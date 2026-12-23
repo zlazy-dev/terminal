@@ -28,6 +28,12 @@ public class TermuxShellEnvironment extends AndroidShellEnvironment {
     /** Environment variable for the termux {@link TermuxConstants#TERMUX_PREFIX_DIR_PATH}. */
     public static final String ENV_PREFIX = "PREFIX";
 
+    /** Environment variables used by termux-exec, which otherwise uses the paths of the package name it was compiled for. */
+    public static final String ENV_TERMUX_APP__DATA_DIR = "TERMUX_APP__DATA_DIR";
+    public static final String ENV_TERMUX_APP__LEGACY_DATA_DIR = "TERMUX_APP__LEGACY_DATA_DIR";
+    public static final String ENV_TERMUX__ROOTFS = "TERMUX__ROOTFS";
+    public static final String ENV_TERMUX__PREFIX = "TERMUX__PREFIX";
+
     public TermuxShellEnvironment() {
         super();
         shellCommandShellEnvironment = new TermuxShellCommandShellEnvironment();
@@ -77,6 +83,11 @@ public class TermuxShellEnvironment extends AndroidShellEnvironment {
 
         environment.put(ENV_HOME, TermuxConstants.TERMUX_HOME_DIR_PATH);
         environment.put(ENV_PREFIX, TermuxConstants.TERMUX_PREFIX_DIR_PATH);
+
+        environment.put(ENV_TERMUX_APP__DATA_DIR, TermuxConstants.TERMUX_INTERNAL_PRIVATE_APP_DATA_DIR_PATH);
+        environment.put(ENV_TERMUX_APP__LEGACY_DATA_DIR, TermuxConstants.TERMUX_INTERNAL_PRIVATE_APP_DATA_DIR_PATH);
+        environment.put(ENV_TERMUX__ROOTFS, TermuxConstants.TERMUX_FILES_DIR_PATH);
+        environment.put(ENV_TERMUX__PREFIX, TermuxConstants.TERMUX_PREFIX_DIR_PATH);
 
         // If failsafe is not enabled, then we keep default PATH and TMPDIR so that system binaries can be used
         if (!isFailSafe) {

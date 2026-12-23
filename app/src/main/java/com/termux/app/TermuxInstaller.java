@@ -6,7 +6,9 @@ import android.app.ProgressDialog;
 import android.content.Context;
 import android.os.Build;
 import android.os.Environment;
+import android.system.ErrnoException;
 import android.system.Os;
+import android.system.OsConstants;
 import android.util.Pair;
 import android.view.WindowManager;
 
@@ -25,8 +27,11 @@ import com.termux.shared.termux.shell.command.environment.TermuxShellEnvironment
 
 import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.util.ArrayList;
 import java.util.List;
@@ -56,6 +61,9 @@ import static com.termux.shared.termux.TermuxConstants.TERMUX_STAGING_PREFIX_DIR
  * (5.1) If the zip entry encountered is SYMLINKS.txt, go through it and remember all symlinks to setup.
  * <p/>
  * (5.2) For every other zip entry, extract it into $STAGING_PREFIX and set execute permissions if necessary.
+ * <p/>
+ * The bootstrap is compiled for the "com.termux" package, so {@link TermuxPrefixRelocator} is used to relocate the files
+ * and symlinks while extracting them. An apt hook is installed to do the same for packages that are installed later.
  */
 final class TermuxInstaller {
 
@@ -99,6 +107,14 @@ final class TermuxInstaller {
             MessageDialogUtils.showMessage(activity,
                 activity.getString(R.string.bootstrap_error_title),
                 bootstrapErrorMessage, null);
+            return;
+        }
+
+        // Must be done even if bootstrap is already installed, since android may have cleared the cache directory
+        try {
+            createRelocationSymlinks();
+        } catch (Exception e) {
+            showBootstrapErrorDialog(activity, whenDone, Logger.getStackTracesMarkdownString(null, Logger.getStackTracesStringArray(e)));
             return;
         }
 
@@ -167,7 +183,7 @@ final class TermuxInstaller {
                                     String[] parts = line.split("←");
                                     if (parts.length != 2)
                                         throw new RuntimeException("Malformed symlink line: " + line);
-                                    String oldPath = parts[0];
+                                    String oldPath = TermuxPrefixRelocator.relocateText(parts[0]);
                                     String newPath = TERMUX_STAGING_PREFIX_DIR_PATH + "/" + parts[1];
                                     symlinks.add(Pair.create(oldPath, newPath));
 
@@ -189,11 +205,11 @@ final class TermuxInstaller {
                                 }
 
                                 if (!isDirectory) {
-                                    try (FileOutputStream outStream = new FileOutputStream(targetFile)) {
-                                        int readBytes;
-                                        while ((readBytes = zipInput.read(buffer)) != -1)
-                                            outStream.write(buffer, 0, readBytes);
-                                    }
+                                    ByteArrayOutputStream content = new ByteArrayOutputStream();
+                                    int readBytes;
+                                    while ((readBytes = zipInput.read(buffer)) != -1)
+                                        content.write(buffer, 0, readBytes);
+                                    writeFile(targetFile, TermuxPrefixRelocator.relocate(content.toByteArray()));
                                     if (zipEntryName.startsWith("bin/") || zipEntryName.startsWith("libexec") ||
                                         zipEntryName.startsWith("lib/apt/apt-helper") || zipEntryName.startsWith("lib/apt/methods")) {
                                         //noinspection OctalInteger
@@ -209,6 +225,8 @@ final class TermuxInstaller {
                     for (Pair<String, String> symlink : symlinks) {
                         Os.symlink(symlink.first, symlink.second);
                     }
+
+                    installRelocationHook(activity);
 
                     Logger.logInfo(LOG_TAG, "Moving termux prefix staging to prefix directory.");
 
@@ -373,6 +391,59 @@ final class TermuxInstaller {
 
     private static Error ensureDirectoryExists(File directory) {
         return FileUtils.createDirectoryFile(directory.getAbsolutePath());
+    }
+
+    /** Create the symlinks that relocated binaries use, check {@link TermuxPrefixRelocator}. */
+    private static void createRelocationSymlinks() throws Exception {
+        // apt cannot create its cache directory itself through a dangling symlink
+        Error error = ensureDirectoryExists(new File(TermuxConstants.TERMUX_INTERNAL_PRIVATE_APP_DATA_DIR, "cache/apt"));
+        if (error != null)
+            throw new IOException(error.getMessage());
+
+        for (TermuxPrefixRelocator.Alias alias : TermuxPrefixRelocator.ALIASES) {
+            try {
+                if (alias.linkTarget.equals(Os.readlink(alias.linkPath))) continue;
+            } catch (ErrnoException e) {
+                if (e.errno != OsConstants.ENOENT) throw e;
+            }
+            //noinspection ResultOfMethodCallIgnored
+            new File(alias.linkPath).delete();
+            Os.symlink(alias.linkTarget, alias.linkPath);
+        }
+    }
+
+    /** Install the apt hook that relocates packages before they are installed. */
+    private static void installRelocationHook(Context context) throws Exception {
+        File hookFile = new File(TERMUX_STAGING_PREFIX_DIR, "bin/termux-relocate-debs");
+        try (InputStream inputStream = context.getResources().openRawResource(R.raw.termux_relocate_debs)) {
+            ByteArrayOutputStream script = new ByteArrayOutputStream();
+            byte[] buffer = new byte[4096];
+            int readBytes;
+            while ((readBytes = inputStream.read(buffer)) != -1)
+                script.write(buffer, 0, readBytes);
+            writeFile(hookFile, script.toString("UTF-8")
+                .replace("@TERMUX_PREFIX@", TERMUX_PREFIX_DIR_PATH)
+                .replace("@TERMUX_PACKAGE_NAME@", TermuxConstants.TERMUX_PACKAGE_NAME)
+                .getBytes("UTF-8"));
+        }
+        //noinspection OctalInteger
+        Os.chmod(hookFile.getAbsolutePath(), 0700);
+
+        writeFile(new File(TERMUX_STAGING_PREFIX_DIR, "etc/termux-relocate/text.sed"),
+            TermuxPrefixRelocator.getTextSedScript().getBytes("UTF-8"));
+        writeFile(new File(TERMUX_STAGING_PREFIX_DIR, "etc/termux-relocate/binary.sed"),
+            TermuxPrefixRelocator.getBinarySedScript().getBytes("UTF-8"));
+        writeFile(new File(TERMUX_STAGING_PREFIX_DIR, "etc/apt/apt.conf.d/00termux-relocate-debs"),
+            ("DPkg::Pre-Install-Pkgs { \"" + TERMUX_PREFIX_DIR_PATH + "/bin/termux-relocate-debs\"; };\n").getBytes("UTF-8"));
+    }
+
+    private static void writeFile(File file, byte[] content) throws IOException {
+        Error error = ensureDirectoryExists(file.getParentFile());
+        if (error != null)
+            throw new IOException(error.getMessage());
+        try (FileOutputStream outStream = new FileOutputStream(file)) {
+            outStream.write(content);
+        }
     }
 
     public static byte[] loadZipBytes() {
